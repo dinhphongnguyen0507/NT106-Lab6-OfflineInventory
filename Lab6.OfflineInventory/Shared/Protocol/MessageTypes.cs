@@ -23,5 +23,16 @@ namespace Lab6.Shared.Protocol
 
         // Thong bao xung dot du lieu
         public const string Conflict = "CONFLICT";
+
+        // Heartbeat kiem tra ket noi
+        public const string Heartbeat = "HEARTBEAT";
+        public const string HeartbeatAck = "HEARTBEAT_ACK";
+
+        // Server broadcast cap nhat kho theo thoi gian thuc
+        public const string ProductUpdated = "PRODUCT_UPDATED";
+
+        // Client gui lua chon xu ly xung dot
+        public const string ConflictResolve = "CONFLICT_RESOLVE";
+        public const string ConflictResolveResponse = "CONFLICT_RESOLVE_RESPONSE";
     }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -7,7 +8,7 @@ using Lab6.Shared.Protocol;
 namespace Client.Network
 {
     /// <summary>
-    /// Quản lý kết nối TCP và giao tiếp thông điệp giữa ứng dụng WinForms Client và Server.
+    /// Full-duplex TCP client supporting concurrent request/response correlation and server push notifications.
     /// </summary>
     public class InventoryClient : IDisposable
     {
@@ -15,55 +16,43 @@ namespace Client.Network
         public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(10);
 
         private readonly object _stateLock = new();
-        private readonly SemaphoreSlim _ioLock = new(1, 1);
+        private readonly SemaphoreSlim _sendLock = new(1, 1);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<MessageEnvelope>> _pendingRequests = new();
         private readonly TimeSpan _connectTimeout;
         private readonly TimeSpan _requestTimeout;
 
         private TcpClient? _tcpClient;
         private NetworkStream? _stream;
         private CancellationTokenSource? _connectionCts;
+        private Task? _receiveLoopTask;
         private string? _serverIp;
         private int? _serverPort;
         private bool _disposed;
 
-        /// <summary>
-        /// Khởi tạo <see cref="InventoryClient"/> với thời gian chờ mặc định.
-        /// </summary>
+        public event Action<ProductUpdatedNotification>? ProductUpdatedReceived;
+        public event Action<bool>? ConnectionStatusChanged;
+
         public InventoryClient()
             : this(DefaultConnectTimeout, DefaultRequestTimeout)
         {
         }
 
-        /// <summary>
-        /// Khởi tạo <see cref="InventoryClient"/> với thời gian chờ kết nối và phản hồi tùy chỉnh.
-        /// </summary>
-        /// <param name="connectTimeout">Thời gian chờ tối đa khi kết nối tới Server.</param>
-        /// <param name="requestTimeout">Thời gian chờ tối đa cho một cặp gửi Request / nhận Response.</param>
         public InventoryClient(TimeSpan connectTimeout, TimeSpan requestTimeout)
         {
             if (connectTimeout <= TimeSpan.Zero)
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(connectTimeout),
-                    connectTimeout,
-                    "Thời gian chờ kết nối phải lớn hơn 0.");
+                throw new ArgumentOutOfRangeException(nameof(connectTimeout), connectTimeout, "Connect timeout must be positive.");
             }
 
             if (requestTimeout <= TimeSpan.Zero)
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(requestTimeout),
-                    requestTimeout,
-                    "Thời gian chờ phản hồi phải lớn hơn 0.");
+                throw new ArgumentOutOfRangeException(nameof(requestTimeout), requestTimeout, "Request timeout must be positive.");
             }
 
             _connectTimeout = connectTimeout;
             _requestTimeout = requestTimeout;
         }
 
-        /// <summary>
-        /// Trạng thái kết nối hiện tại tới Server.
-        /// </summary>
         public bool IsConnected
         {
             get
@@ -75,9 +64,6 @@ namespace Client.Network
             }
         }
 
-        /// <summary>
-        /// Địa chỉ IP hoặc tên máy chủ Server đang kết nối (nếu có).
-        /// </summary>
         public string? ServerIp
         {
             get
@@ -89,9 +75,6 @@ namespace Client.Network
             }
         }
 
-        /// <summary>
-        /// Cổng Server đang kết nối (nếu có).
-        /// </summary>
         public int? ServerPort
         {
             get
@@ -103,156 +86,99 @@ namespace Client.Network
             }
         }
 
-        /// <summary>
-        /// Thiết lập kết nối TCP tới Server theo địa chỉ IP/hostname và cổng chỉ định.
-        /// Nếu đang có kết nối cũ, kết nối cũ sẽ được đóng trước khi tạo kết nối mới.
-        /// </summary>
-        /// <param name="ip">Địa chỉ IP hoặc tên máy chủ của Server.</param>
-        /// <param name="port">Cổng lắng nghe của Server (1..65535).</param>
-        /// <param name="cancellationToken">Token hủy thao tác kết nối.</param>
         public async Task ConnectAsync(string ip, int port, CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
 
             if (string.IsNullOrWhiteSpace(ip))
             {
-                throw new ArgumentException("Địa chỉ IP hoặc tên máy chủ không được để trống.", nameof(ip));
+                throw new ArgumentException("Server IP/hostname must not be empty.", nameof(ip));
             }
 
             if (port is < 1 or > IPEndPoint.MaxPort)
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(port),
-                    port,
-                    $"Cổng kết nối phải nằm trong khoảng từ 1 đến {IPEndPoint.MaxPort}.");
+                throw new ArgumentOutOfRangeException(nameof(port), port, $"Port must be between 1 and {IPEndPoint.MaxPort}.");
             }
 
             string targetHost = ip.Trim();
+            DisconnectCore(notifyIfConnected: false);
 
-            // Đóng kết nối hiện tại (nếu có) để hủy thao tác cũ trước khi chờ khóa I/O.
-            DisconnectCore();
+            IPAddress? parsedAddress = IPAddress.TryParse(targetHost, out IPAddress? addr) ? addr : null;
+            TcpClient tcpClient = parsedAddress is not null
+                ? new TcpClient(parsedAddress.AddressFamily)
+                : new TcpClient();
 
-            await WaitForIoLockAsync(cancellationToken).ConfigureAwait(false);
+            var connectionCts = new CancellationTokenSource();
+            using var timeoutCts = new CancellationTokenSource(_connectTimeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                connectionCts.Token,
+                timeoutCts.Token);
+
+            NetworkStream? stream = null;
             try
             {
-                ThrowIfDisposed();
+                if (parsedAddress is not null)
+                {
+                    await tcpClient.ConnectAsync(parsedAddress, port, linkedCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await tcpClient.ConnectAsync(targetHost, port, linkedCts.Token).ConfigureAwait(false);
+                }
 
-                // Đảm bảo không còn kết nối nào tồn tại nếu có luồng khác vừa kết nối trước khi vào khóa.
-                DisconnectCore();
-
-                IPAddress? parsedAddress = IPAddress.TryParse(targetHost, out IPAddress? addr) ? addr : null;
-                TcpClient tcpClient = parsedAddress is not null
-                    ? new TcpClient(parsedAddress.AddressFamily)
-                    : new TcpClient();
-
-                var connectionCts = new CancellationTokenSource();
-                CancellationToken connectionToken = connectionCts.Token;
-
-                using var timeoutCts = new CancellationTokenSource(_connectTimeout);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                    cancellationToken,
-                    connectionToken,
-                    timeoutCts.Token);
+                stream = tcpClient.GetStream();
 
                 lock (_stateLock)
                 {
                     if (_disposed)
                     {
-                        DisposeQuietly(tcpClient);
-                        DisposeQuietly(connectionCts);
                         throw new ObjectDisposedException(nameof(InventoryClient));
                     }
 
+                    _tcpClient = tcpClient;
+                    _stream = stream;
                     _connectionCts = connectionCts;
+                    _serverIp = targetHost;
+                    _serverPort = port;
+                    _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(stream, connectionCts));
                 }
 
-                NetworkStream? stream = null;
-                try
-                {
-                    if (parsedAddress is not null)
-                    {
-                        await tcpClient.ConnectAsync(parsedAddress, port, linkedCts.Token).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await tcpClient.ConnectAsync(targetHost, port, linkedCts.Token).ConfigureAwait(false);
-                    }
-
-                    stream = tcpClient.GetStream();
-
-                    lock (_stateLock)
-                    {
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(InventoryClient));
-                        }
-
-                        if (!ReferenceEquals(_connectionCts, connectionCts) || connectionToken.IsCancellationRequested)
-                        {
-                            throw new IOException($"Quá trình kết nối tới Server ({targetHost}:{port}) đã bị hủy.");
-                        }
-
-                        _tcpClient = tcpClient;
-                        _stream = stream;
-                        _serverIp = targetHost;
-                        _serverPort = port;
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    throw;
-                }
-                catch (OperationCanceledException ex) when (connectionToken.IsCancellationRequested)
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    if (_disposed)
-                    {
-                        throw new ObjectDisposedException(nameof(InventoryClient), ex);
-                    }
-
-                    throw new IOException($"Quá trình kết nối tới Server ({targetHost}:{port}) đã bị hủy.", ex);
-                }
-                catch (OperationCanceledException ex)
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    throw new TimeoutException(
-                        $"Không thể kết nối tới Server ({targetHost}:{port}): hết thời gian chờ sau {_connectTimeout.TotalSeconds:0.#} giây.",
-                        ex);
-                }
-                catch (SocketException ex)
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    throw new IOException(
-                        $"Không thể kết nối tới Server ({targetHost}:{port}). {DescribeSocketError(ex)}",
-                        ex);
-                }
-                catch (Exception ex) when (ex is not IOException and not ObjectDisposedException)
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    throw new IOException(
-                        $"Không thể kết nối tới Server ({targetHost}:{port}): {ex.Message}",
-                        ex);
-                }
-                catch
-                {
-                    CleanupFailedConnect(tcpClient, stream, connectionCts);
-                    throw;
-                }
+                ConnectionStatusChanged?.Invoke(true);
             }
-            finally
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                ReleaseIoLockSafely();
+                CleanupConnectFailure(tcpClient, stream, connectionCts);
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                CleanupConnectFailure(tcpClient, stream, connectionCts);
+                throw new TimeoutException(
+                    $"Không thể kết nối tới Server ({targetHost}:{port}): hết thời gian chờ sau {_connectTimeout.TotalSeconds:0.#} giây.",
+                    ex);
+            }
+            catch (SocketException ex)
+            {
+                CleanupConnectFailure(tcpClient, stream, connectionCts);
+                throw new IOException(
+                    $"Không thể kết nối tới Server ({targetHost}:{port}). {DescribeSocketError(ex)}",
+                    ex);
+            }
+            catch (Exception ex) when (ex is not IOException and not ObjectDisposedException)
+            {
+                CleanupConnectFailure(tcpClient, stream, connectionCts);
+                throw new IOException(
+                    $"Không thể kết nối tới Server ({targetHost}:{port}): {ex.Message}",
+                    ex);
+            }
+            catch
+            {
+                CleanupConnectFailure(tcpClient, stream, connectionCts);
+                throw;
             }
         }
 
-        /// <summary>
-        /// Gửi yêu cầu đăng ký chi nhánh tới Server và trả về kết quả phản hồi.
-        /// </summary>
-        /// <param name="branchId">Mã chi nhánh cần đăng ký.</param>
-        /// <param name="branchName">Tên chi nhánh cần đăng ký.</param>
-        /// <param name="cancellationToken">Token hủy thao tác gửi/nhận.</param>
-        /// <returns>Đối tượng <see cref="RegisterBranchResponse"/> phản hồi từ Server.</returns>
         public async Task<RegisterBranchResponse> RegisterBranchAsync(
             string branchId,
             string branchName,
@@ -277,25 +203,105 @@ namespace Client.Network
             };
 
             MessageEnvelope requestEnvelope = MessageEnvelope.Create(MessageTypes.RegisterBranch, request);
-
-            MessageEnvelope responseEnvelope = await SendAndReceiveAsync(requestEnvelope, cancellationToken)
+            MessageEnvelope responseEnvelope = await SendAndReceiveAsync(requestEnvelope, _requestTimeout, cancellationToken)
                 .ConfigureAwait(false);
 
             return ParseRegisterBranchResponse(responseEnvelope);
         }
 
-        /// <summary>
-        /// Đóng kết nối TCP hiện tại và giải phóng tài nguyên mạng.
-        /// Đối tượng <see cref="InventoryClient"/> vẫn có thể tái sử dụng để gọi <see cref="ConnectAsync"/> lại.
-        /// </summary>
-        public void Disconnect()
+        public async Task SendHeartbeatAsync(
+            string branchId,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default)
         {
-            DisconnectCore();
+            ThrowIfDisposed();
+
+            var payload = new HeartbeatPayload
+            {
+                BranchId = branchId,
+                TimestampUtc = DateTime.UtcNow
+            };
+
+            MessageEnvelope envelope = MessageEnvelope.Create(MessageTypes.Heartbeat, payload);
+            MessageEnvelope response = await SendAndReceiveAsync(
+                envelope,
+                timeout ?? TimeSpan.FromMilliseconds(2500),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!string.Equals(response.Type, MessageTypes.HeartbeatAck, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Unexpected heartbeat response type: {response.Type}");
+            }
         }
 
-        /// <summary>
-        /// Đóng kết nối và giải phóng toàn bộ tài nguyên của <see cref="InventoryClient"/>.
-        /// </summary>
+        public async Task<SyncSnapshotResponse> PullSnapshotAsync(
+            string branchId,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            var request = new SyncPullRequest { BranchId = branchId };
+            MessageEnvelope envelope = MessageEnvelope.Create(MessageTypes.SyncPull, request);
+            MessageEnvelope response = await SendAndReceiveAsync(envelope, _requestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.Equals(response.Type, MessageTypes.SyncSnapshot, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Unexpected pull response type: {response.Type}");
+            }
+
+            return response.GetData<SyncSnapshotResponse>() ?? new SyncSnapshotResponse();
+        }
+
+        public async Task<SyncPushResultResponse> PushOperationsAsync(
+            string branchId,
+            List<InventoryOperationDto> operations,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            var request = new SyncPushRequest
+            {
+                BranchId = branchId,
+                Operations = operations
+            };
+
+            MessageEnvelope envelope = MessageEnvelope.Create(MessageTypes.SyncPush, request);
+            MessageEnvelope response = await SendAndReceiveAsync(envelope, _requestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.Equals(response.Type, MessageTypes.SyncPushResult, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Unexpected push response type: {response.Type}");
+            }
+
+            return response.GetData<SyncPushResultResponse>() ?? new SyncPushResultResponse();
+        }
+
+        public async Task<ConflictResolveResponse> ResolveConflictAsync(
+            ConflictResolveRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            MessageEnvelope envelope = MessageEnvelope.Create(MessageTypes.ConflictResolve, request);
+            MessageEnvelope response = await SendAndReceiveAsync(envelope, _requestTimeout, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.Equals(response.Type, MessageTypes.ConflictResolveResponse, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Unexpected conflict resolve response type: {response.Type}");
+            }
+
+            return response.GetData<ConflictResolveResponse>()
+                ?? new ConflictResolveResponse { Success = false, Message = "Phản hồi rỗng từ Server." };
+        }
+
+        public void Disconnect()
+        {
+            DisconnectCore(notifyIfConnected: true);
+        }
+
         public void Dispose()
         {
             Dispose(disposing: true);
@@ -319,173 +325,142 @@ namespace Client.Network
                 _disposed = true;
             }
 
-            DisconnectCore();
-            DisposeQuietly(_ioLock);
+            DisconnectCore(notifyIfConnected: false);
+            DisposeQuietly(_sendLock);
         }
 
         private async Task<MessageEnvelope> SendAndReceiveAsync(
             MessageEnvelope requestEnvelope,
+            TimeSpan timeout,
             CancellationToken cancellationToken)
         {
-            await WaitForIoLockAsync(cancellationToken).ConfigureAwait(false);
-            try
+            NetworkStream stream;
+            CancellationToken connectionToken;
+
+            lock (_stateLock)
             {
                 ThrowIfDisposed();
 
-                NetworkStream stream;
-                CancellationToken connectionToken;
-                CancellationTokenSource timeoutCts;
-                CancellationTokenSource linkedCts;
-                bool peerClosedWhileIdle;
-
-                lock (_stateLock)
+                if (_tcpClient is null || _stream is null || _connectionCts is null || !IsConnectionAliveNoLock())
                 {
-                    if (_tcpClient is null || _stream is null || _connectionCts is null)
-                    {
-                        throw new InvalidOperationException(
-                            "Chưa kết nối tới Server. Vui lòng gọi ConnectAsync trước khi gửi yêu cầu.");
-                    }
-
-                    peerClosedWhileIdle = !IsConnectionAliveNoLock();
-                    stream = _stream;
-                    connectionToken = _connectionCts.Token;
-                    timeoutCts = new CancellationTokenSource(_requestTimeout);
-                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                        cancellationToken,
-                        connectionToken,
-                        timeoutCts.Token);
+                    throw new IOException("Chưa kết nối hoặc đã mất kết nối tới Server.");
                 }
 
-                using (timeoutCts)
-                using (linkedCts)
+                stream = _stream;
+                connectionToken = _connectionCts.Token;
+            }
+
+            var tcs = new TaskCompletionSource<MessageEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_pendingRequests.TryAdd(requestEnvelope.MessageId, tcs))
+            {
+                throw new InvalidOperationException($"Duplicate MessageId: {requestEnvelope.MessageId}");
+            }
+
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                connectionToken,
+                timeoutCts.Token);
+
+            try
+            {
+                await _sendLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                try
                 {
-                    if (peerClosedWhileIdle)
-                    {
-                        DisconnectCore();
-                        throw new IOException("Server đã ngắt kết nối.");
-                    }
-
-                    try
-                    {
-                        await PacketHelper.SendAsync(stream, requestEnvelope, linkedCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        DisconnectCore();
-                        throw;
-                    }
-                    catch (OperationCanceledException ex) when (connectionToken.IsCancellationRequested)
-                    {
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(InventoryClient), ex);
-                        }
-
-                        throw new IOException("Kết nối tới Server đã bị đóng khi đang gửi yêu cầu.", ex);
-                    }
-                    catch (OperationCanceledException ex)
-                    {
-                        DisconnectCore();
-                        throw new TimeoutException(
-                            $"Hết thời gian chờ khi gửi yêu cầu tới Server sau {_requestTimeout.TotalSeconds:0.#} giây.",
-                            ex);
-                    }
-                    catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-                    {
-                        DisconnectCore();
-
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(InventoryClient), ex);
-                        }
-
-                        if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                        {
-                            throw new TimeoutException(
-                                $"Hết thời gian chờ khi gửi yêu cầu tới Server sau {_requestTimeout.TotalSeconds:0.#} giây.",
-                                ex);
-                        }
-
-                        if (cancellationToken.IsCancellationRequested)
-                        {
-                            throw new OperationCanceledException("Thao tác gửi yêu cầu đã bị hủy.", ex, cancellationToken);
-                        }
-
-                        throw new IOException("Mất kết nối tới Server khi gửi yêu cầu.", ex);
-                    }
-
-                    MessageEnvelope? responseEnvelope;
-                    try
-                    {
-                        responseEnvelope = await PacketHelper.ReceiveAsync(stream, linkedCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        DisconnectCore();
-                        throw;
-                    }
-                    catch (OperationCanceledException ex) when (connectionToken.IsCancellationRequested)
-                    {
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(InventoryClient), ex);
-                        }
-
-                        throw new IOException("Kết nối tới Server đã bị đóng trong khi chờ phản hồi.", ex);
-                    }
-                    catch (OperationCanceledException ex)
-                    {
-                        DisconnectCore();
-                        throw new TimeoutException(
-                            $"Request không nhận được phản hồi từ Server sau {_requestTimeout.TotalSeconds:0.#} giây.",
-                            ex);
-                    }
-                    catch (EndOfStreamException ex)
-                    {
-                        DisconnectCore();
-                        throw new IOException("Server đã ngắt kết nối đột ngột trước khi hoàn tất phản hồi.", ex);
-                    }
-                    catch (InvalidDataException ex)
-                    {
-                        DisconnectCore();
-                        throw new InvalidDataException($"Nhận dữ liệu không hợp lệ từ Server: {ex.Message}", ex);
-                    }
-                    catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-                    {
-                        DisconnectCore();
-
-                        if (_disposed)
-                        {
-                            throw new ObjectDisposedException(nameof(InventoryClient), ex);
-                        }
-
-                        if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                        {
-                            throw new TimeoutException(
-                                $"Request không nhận được phản hồi từ Server sau {_requestTimeout.TotalSeconds:0.#} giây.",
-                                ex);
-                        }
-
-                        if (cancellationToken.IsCancellationRequested)
-                        {
-                            throw new OperationCanceledException("Thao tác chờ phản hồi đã bị hủy.", ex, cancellationToken);
-                        }
-
-                        throw new IOException("Mất kết nối tới Server trong khi chờ phản hồi.", ex);
-                    }
-
-                    if (responseEnvelope is null)
-                    {
-                        DisconnectCore();
-                        throw new IOException("Server đã ngắt kết nối và không gửi phản hồi.");
-                    }
-
-                    return responseEnvelope;
+                    await PacketHelper.SendAsync(stream, requestEnvelope, linkedCts.Token).ConfigureAwait(false);
                 }
+                finally
+                {
+                    _sendLock.Release();
+                }
+
+                using CancellationTokenRegistration reg = linkedCts.Token.Register(() =>
+                {
+                    tcs.TrySetCanceled(linkedCts.Token);
+                });
+
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException ex) when (connectionToken.IsCancellationRequested)
+            {
+                throw new IOException("Kết nối tới Server đã bị đóng trong khi chờ phản hồi.", ex);
+            }
+            catch (OperationCanceledException ex)
+            {
+                DisconnectCore(notifyIfConnected: true);
+                throw new TimeoutException(
+                    $"Hết thời gian chờ phản hồi từ Server sau {timeout.TotalSeconds:0.#} giây.",
+                    ex);
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+                DisconnectCore(notifyIfConnected: true);
+                throw new IOException("Mất kết nối tới Server khi giao tiếp.", ex);
             }
             finally
             {
-                ReleaseIoLockSafely();
+                _pendingRequests.TryRemove(requestEnvelope.MessageId, out _);
+            }
+        }
+
+        private async Task ReceiveLoopAsync(NetworkStream stream, CancellationTokenSource connectionCts)
+        {
+            CancellationToken ct = connectionCts.Token;
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    MessageEnvelope? envelope = await PacketHelper.ReceiveAsync(stream, ct).ConfigureAwait(false);
+                    if (envelope is null)
+                    {
+                        break;
+                    }
+
+                    if (string.Equals(envelope.Type, MessageTypes.ProductUpdated, StringComparison.Ordinal))
+                    {
+                        ProductUpdatedNotification? notification = envelope.GetData<ProductUpdatedNotification>();
+                        if (notification is not null)
+                        {
+                            try
+                            {
+                                ProductUpdatedReceived?.Invoke(notification);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (_pendingRequests.TryRemove(envelope.MessageId, out TaskCompletionSource<MessageEnvelope>? tcs))
+                    {
+                        tcs.TrySetResult(envelope);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+            finally
+            {
+                // Only tear down if this receive loop still owns the active connection
+                bool isStillActive;
+                lock (_stateLock)
+                {
+                    isStillActive = ReferenceEquals(_connectionCts, connectionCts);
+                }
+
+                if (isStillActive)
+                {
+                    DisconnectCore(notifyIfConnected: true);
+                }
             }
         }
 
@@ -499,49 +474,17 @@ namespace Client.Network
 
             if (responseEnvelope.Data is null || responseEnvelope.Data.Value.ValueKind != JsonValueKind.Object)
             {
-                throw new InvalidDataException(
-                    "Phản hồi từ Server không chứa dữ liệu RegisterBranchResponse hợp lệ.");
+                throw new InvalidDataException("Phản hồi từ Server không chứa dữ liệu RegisterBranchResponse hợp lệ.");
             }
 
-            if (!HasPropertyCaseInsensitive(responseEnvelope.Data.Value, nameof(RegisterBranchResponse.Success)))
-            {
-                throw new InvalidDataException(
-                    "Dữ liệu RegisterBranchResponse từ Server bị thiếu trường 'success'.");
-            }
-
-            RegisterBranchResponse? response;
-            try
-            {
-                response = responseEnvelope.GetData<RegisterBranchResponse>();
-            }
-            catch (JsonException ex)
-            {
-                throw new InvalidDataException(
-                    "Không thể giải mã dữ liệu RegisterBranchResponse từ Server.",
-                    ex);
-            }
-
+            RegisterBranchResponse? response = responseEnvelope.GetData<RegisterBranchResponse>();
             if (response is null)
             {
-                throw new InvalidDataException(
-                    "Phản hồi từ Server không chứa dữ liệu RegisterBranchResponse.");
+                throw new InvalidDataException("Phản hồi từ Server không chứa dữ liệu RegisterBranchResponse.");
             }
 
             response.Message ??= string.Empty;
             return response;
-        }
-
-        private static bool HasPropertyCaseInsensitive(JsonElement element, string propertyName)
-        {
-            foreach (JsonProperty property in element.EnumerateObject())
-            {
-                if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private bool IsConnectionAliveNoLock()
@@ -556,24 +499,22 @@ namespace Client.Network
                 Socket socket = _tcpClient.Client;
                 return !(socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0);
             }
-            catch (ObjectDisposedException)
-            {
-                return false;
-            }
-            catch (SocketException)
+            catch
             {
                 return false;
             }
         }
 
-        private void DisconnectCore()
+        private void DisconnectCore(bool notifyIfConnected)
         {
             TcpClient? tcpClient;
             NetworkStream? stream;
             CancellationTokenSource? connectionCts;
+            bool wasConnected;
 
             lock (_stateLock)
             {
+                wasConnected = _tcpClient is not null;
                 tcpClient = _tcpClient;
                 stream = _stream;
                 connectionCts = _connectionCts;
@@ -581,73 +522,42 @@ namespace Client.Network
                 _tcpClient = null;
                 _stream = null;
                 _connectionCts = null;
+                _receiveLoopTask = null;
                 _serverIp = null;
                 _serverPort = null;
             }
 
             if (connectionCts is not null)
             {
-                try
-                {
-                    connectionCts.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-
+                try { connectionCts.Cancel(); } catch { }
                 DisposeQuietly(connectionCts);
             }
 
             DisposeQuietly(stream);
             DisposeQuietly(tcpClient);
+
+            foreach (KeyValuePair<string, TaskCompletionSource<MessageEnvelope>> kvp in _pendingRequests)
+            {
+                if (_pendingRequests.TryRemove(kvp.Key, out TaskCompletionSource<MessageEnvelope>? tcs))
+                {
+                    tcs.TrySetException(new IOException("Kết nối tới Server đã bị đóng."));
+                }
+            }
+
+            if (wasConnected && notifyIfConnected)
+            {
+                ConnectionStatusChanged?.Invoke(false);
+            }
         }
 
-        private void CleanupFailedConnect(
+        private static void CleanupConnectFailure(
             TcpClient tcpClient,
             NetworkStream? stream,
             CancellationTokenSource connectionCts)
         {
-            bool ownsCts = false;
-            lock (_stateLock)
-            {
-                if (ReferenceEquals(_connectionCts, connectionCts))
-                {
-                    _connectionCts = null;
-                    ownsCts = true;
-                }
-            }
-
             DisposeQuietly(stream);
             DisposeQuietly(tcpClient);
-
-            if (ownsCts)
-            {
-                DisposeQuietly(connectionCts);
-            }
-        }
-
-        private async Task WaitForIoLockAsync(CancellationToken cancellationToken)
-        {
-            try
-            {
-                await _ioLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException ex)
-            {
-                throw new ObjectDisposedException(nameof(InventoryClient), ex);
-            }
-        }
-
-        private void ReleaseIoLockSafely()
-        {
-            try
-            {
-                _ioLock.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Đối tượng đã bị Dispose trong lúc thao tác đang kết thúc.
-            }
+            DisposeQuietly(connectionCts);
         }
 
         private void ThrowIfDisposed()
@@ -671,14 +581,7 @@ namespace Client.Network
                 return;
             }
 
-            try
-            {
-                disposable.Dispose();
-            }
-            catch
-            {
-                // Bỏ qua lỗi khi giải phóng tài nguyên đã đóng.
-            }
+            try { disposable.Dispose(); } catch { }
         }
     }
 }
