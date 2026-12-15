@@ -1,18 +1,14 @@
 ﻿using System.Text;
-using Server.Database;
+using Lab6.Server.Services;
 using Server.Network;
-using Server.Repositories;
-using Server.Services;
 
 Console.OutputEncoding = Encoding.UTF8;
 Console.InputEncoding = Encoding.UTF8;
 
 try
 {
-    // Khởi tạo tầng Database & Service của Phong (TV3)
-    var dbConnection = new DatabaseConnection(); // chờ Phong
-    var branchRepo = new BranchRepository(dbConnection);
-    var branchService = new BranchRegistrationService(branchRepo);
+    // Khởi tạo trực tiếp Service của Phong (TV3)
+    var branchService = new BranchRegistrationService();
 
     var server = new TcpServer(port: 5000, branchService);
 
