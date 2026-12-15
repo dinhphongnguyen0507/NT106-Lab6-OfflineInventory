@@ -7,4 +7,15 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\Shared\Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Folder Include="Reposistories\" />
+    <Folder Include="Services\" />
+    <Folder Include="Database\" />
+    <Folder Include="Network\" />
+  </ItemGroup>
+
 </Project>

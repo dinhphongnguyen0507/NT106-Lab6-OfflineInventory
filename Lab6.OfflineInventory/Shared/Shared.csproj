@@ -6,4 +6,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Folder Include="Message\" />
+    <Folder Include="DTOs\" />
+  </ItemGroup>
+
 </Project>
