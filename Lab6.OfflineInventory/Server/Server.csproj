@@ -15,7 +15,6 @@
     <Folder Include="Reposistories\" />
     <Folder Include="Services\" />
     <Folder Include="Database\" />
-    <Folder Include="Network\" />
   </ItemGroup>
 
 </Project>
