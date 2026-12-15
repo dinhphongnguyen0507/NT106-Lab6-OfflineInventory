@@ -1,0 +1,13 @@
+.vs/
+**/bin/
+**/obj/
+*.user
+*.suo
+
+# Database local cua tung chi nhanh
+*.db
+*.db-shm
+*.db-wal
+
+# File cau hinh rieng co thong tin ket noi
+appsettings.*.local.json
