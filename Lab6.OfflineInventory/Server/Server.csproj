@@ -12,10 +12,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Folder Include="Reposistories\" />
-    <Folder Include="Services\" />
-    <Folder Include="Database\" />
     <Folder Include="Network\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
   </ItemGroup>
 
 </Project>
